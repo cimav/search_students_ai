@@ -50,7 +50,8 @@ class Student < ApplicationRecord
       query = query.where("term_bounds.last_code_int <= ?", end_val)
     end
 
-    query.distinct
+    # term_bounds está agrupado por student_id (una fila por alumno): no hace falta distinct
+    query
   }
 
   has_many :ordered_terms, -> { order(:code) }, through: :term_students, source: :term
@@ -125,8 +126,9 @@ class Student < ApplicationRecord
     @all_term_codes = if self[:grouped_term_codes].present?
                         self[:grouped_term_codes]
                       else
-                        ordered_terms.load # Carga la relación
-                        ordered_terms.map(&:code).join(", ")
+                        # term_students: :term ya viene precargado en .filtered; ordenamos en memoria
+                        # en vez de precargar otra vez los mismos terms vía ordered_terms
+                        term_students.filter_map { |ts| ts.term&.code }.sort.join(", ")
                       end
   end
 
@@ -185,9 +187,11 @@ class Student < ApplicationRecord
   scope :by_campus,  ->(campus) { where(campus_id: campus) if campus.present? }
 
   def self.filtered(params)
-    students = includes(:program, :area, :supervisor, :co_supervisor, :external_supervisor, :these, :studies_plan,
-                        :country, :state, :previous_institution, :latest_student_mobility, term_students: :term)
-               .references(:program, :area, :supervisor, :co_supervisor, :external_supervisor, :term_students, :term)
+    # preload (una query por asociación) en vez de eager_load: los filtros no usan columnas de las
+    # asociaciones (by_advisor hace sus propios JOINs), así que no hace falta el JOIN gigante con DISTINCT
+    students = preload(:program, :area, :supervisor, :co_supervisor, :external_supervisor, :these, :studies_plan,
+                       :country, :state, :previous_institution, :latest_student_mobility, term_students: :term)
+               .order(:id)
                .by_name(params[:student])
                .by_advisor(params[:advisor])
                .by_program(params[:program_ids])
@@ -199,8 +203,7 @@ class Student < ApplicationRecord
       students = students.filtered_by_term_bounds(params[:term_start], params[:term_final])
     end
 
-    # Pre-cargamos los términos ordenados al final
-    students.preload(:ordered_terms).distinct
+    students
   end
 
   def self.to_csv
@@ -216,7 +219,8 @@ class Student < ApplicationRecord
     CSV.generate(col_sep: "\t", headers: true) do |csv|
       csv << attributes
 
-      find_each do |student|
+      # find_each impone su propio orden por id
+      unscope(:order).find_each do |student|
         csv << [
           student.id,
           student.card,
